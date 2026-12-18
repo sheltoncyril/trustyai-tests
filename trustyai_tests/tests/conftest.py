@@ -17,6 +17,7 @@ from ocp_resources.service import Service
 from ocp_resources.service_account import ServiceAccount
 from ocp_resources.trustyai_service import TrustyAIService
 
+from trustyai_tests.setup.setup_cluster import ensure_mariadb_operator
 from trustyai_tests.tests.constants import (
     TRUSTYAI_SERVICE,
     ODH_OPERATOR,
@@ -139,8 +140,14 @@ def db_credentials(model_namespace):
         yield db_credentials
 
 
+@pytest.fixture(scope="session")
+def mariadb_operator(client: DynamicClient) -> None:
+    """Install the MariaDB operator if the cluster does not have it, so DB-backed tests can create MariaDB CRs"""
+    ensure_mariadb_operator(client)
+
+
 @pytest.fixture(scope="class")
-def mariadb(model_namespace, db_credentials) -> MariaDB:
+def mariadb(mariadb_operator, model_namespace, db_credentials) -> MariaDB:
     with MariaDB(yaml_file="trustyai_tests/manifests/mariadb.yaml") as mariadb:
         wait_for_mariadb_pods(mariadb=mariadb)
         sleep(60)

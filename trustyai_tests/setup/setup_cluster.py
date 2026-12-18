@@ -14,6 +14,7 @@ from multiprocessing import Process
 
 from ocp_resources.catalog_source import CatalogSource
 from ocp_resources.data_science_cluster import DataScienceCluster
+from ocp_resources.custom_resource_definition import CustomResourceDefinition
 from ocp_resources.dsc_initialization import DSCInitialization
 from ocp_resources.mariadb_operator import MariadbOperator
 from ocp_resources.namespace import Namespace
@@ -101,7 +102,7 @@ def install_operators(client, operator_data):
     header("Installing Operators")
 
     processes = []
-    multiprocessing.set_start_method("fork")
+    multiprocessing.set_start_method("fork", force=True)
     for operator in operator_data:
         p = Process(
             target=install_operator,
@@ -191,18 +192,60 @@ def install_mariadb_operator_cr(client, namespace):
     mdb_op.wait_for_condition(condition="Deployed", status=mdb_op.Condition.Status.TRUE, timeout=10 * 60)
 
 
+MARIADB_CRD = "mariadbs.k8s.mariadb.com"
+MARIADB_OPERATOR_NAME = "mariadb-operator"
+
+
+def load_operator_data(artifact_dir=None):
+    """Load operators_config.yaml, optionally copying it into the artifact directory"""
+    operator_config_yaml = os.path.join(pathlib.Path(__file__).parent.resolve(), "operators_config.yaml")
+    with open(operator_config_yaml, "r") as fr:
+        operator_data = yaml.load(fr, yaml.Loader)
+        if artifact_dir:
+            fr.seek(0)
+            with open(os.path.join(artifact_dir, "operators_config.yaml"), "w") as fw:
+                fw.write(fr.read())
+    return operator_data
+
+
+def ensure_mariadb_operator(client):
+    """Make sure the MariaDB operator is available, installing it only if the MariaDB CRD is missing.
+
+    Cluster setup can be skipped (--skip_operators_installation) on clusters that were provisioned elsewhere, e.g.
+    RHOAI smoke gates, without the MariaDB operator. The DB-backed tests then fail with
+    "Couldn't find MariaDB in k8s.mariadb.com api group". This makes the suite self-sufficient.
+    """
+    if CustomResourceDefinition(client=client, name=MARIADB_CRD).exists:
+        logger.info(f"{MARIADB_CRD} CRD already present, not installing the MariaDB operator")
+        return
+
+    header("MariaDB CRD missing, installing the MariaDB operator")
+    mariadb_operator_data = [o for o in load_operator_data() if o["name"] == MARIADB_OPERATOR_NAME]
+    if not mariadb_operator_data:
+        raise RuntimeError(f"{MARIADB_OPERATOR_NAME} not found in operators_config.yaml")
+
+    wait_for_catalog_sources(client, mariadb_operator_data)
+    wait_for_package_manifests(client, mariadb_operator_data)
+    install_operators(client, mariadb_operator_data)
+    verify_operator_running(client, mariadb_operator_data)
+    install_mariadb_operator_cr(client, mariadb_operator_data[0]["namespace"])
+
+    sampler = TimeoutSampler(
+        wait_timeout=300,
+        sleep=RECHECK_INTERVAL,
+        func=lambda: CustomResourceDefinition(client=client, name=MARIADB_CRD).exists,
+        print_func_log=False,
+    )
+    check_sampler(sampler, f"{MARIADB_CRD} CRD available", f"Timeout: {MARIADB_CRD} CRD not available")
+
+
 # === MAIN =========================================================================================
 def setup_cluster(args):
     # load config info
     try:
-        operator_config_yaml = os.path.join(pathlib.Path(__file__).parent.resolve(), "operators_config.yaml")
-        with open(operator_config_yaml, "r") as fr:
-            operator_data = yaml.load(fr, yaml.Loader)
-            fr.seek(0)
-            with open(os.path.join(args.artifact_dir, "operators_config.yaml"), "w") as fw:
-                fw.write(fr.read())
+        operator_data = load_operator_data(args.artifact_dir)
     except FileNotFoundError as e:
-        logger.error(f"Operator config yaml {operator_config_yaml} not found:")
+        logger.error("Operator config yaml operators_config.yaml not found:")
         logger.error(e)
         raise e
 
