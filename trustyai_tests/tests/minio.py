@@ -26,6 +26,13 @@ def create_minio_pod(namespace: Namespace) -> Pod:
             ],
             "image": "quay.io/trustyai/modelmesh-minio-examples:latest",
             "name": name,
+            # Namespaces enforce the "restricted" PodSecurity profile on current OpenShift
+            "securityContext": {
+                "allowPrivilegeEscalation": False,
+                "capabilities": {"drop": ["ALL"]},
+                "runAsNonRoot": True,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
         }
     ]
 

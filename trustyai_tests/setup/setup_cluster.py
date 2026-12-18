@@ -16,6 +16,7 @@ from ocp_resources.catalog_source import CatalogSource
 from ocp_resources.data_science_cluster import DataScienceCluster
 from ocp_resources.custom_resource_definition import CustomResourceDefinition
 from ocp_resources.dsc_initialization import DSCInitialization
+from ocp_resources.endpoints import Endpoints
 from ocp_resources.mariadb_operator import MariadbOperator
 from ocp_resources.namespace import Namespace
 from ocp_resources.package_manifest import PackageManifest
@@ -31,6 +32,7 @@ from trustyai_tests.tests.utils import (
     get_num_running_containers,
     log_namespace_pods,
     log_namespace_logs,
+    wait_for_mariadb_operator_pods,
 )
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -190,6 +192,7 @@ def install_mariadb_operator_cr(client, namespace):
     )
     mdb_op.deploy()
     mdb_op.wait_for_condition(condition="Deployed", status=mdb_op.Condition.Status.TRUE, timeout=10 * 60)
+    return mdb_op
 
 
 MARIADB_CRD = "mariadbs.k8s.mariadb.com"
@@ -228,7 +231,21 @@ def ensure_mariadb_operator(client):
     wait_for_package_manifests(client, mariadb_operator_data)
     install_operators(client, mariadb_operator_data)
     verify_operator_running(client, mariadb_operator_data)
-    install_mariadb_operator_cr(client, mariadb_operator_data[0]["namespace"])
+    mdb_op = install_mariadb_operator_cr(client, mariadb_operator_data[0]["namespace"])
+
+    # The CR is "Deployed" before the operator, cert-controller and webhook pods exist. Creating a MariaDB
+    # before the admission webhook has endpoints fails with "no endpoints available for service".
+    wait_for_mariadb_operator_pods(mdb_op)
+    webhook = Endpoints(client=client, name="mariadb-operator-webhook", namespace=mdb_op.namespace)
+    sampler = TimeoutSampler(
+        wait_timeout=300,
+        sleep=RECHECK_INTERVAL,
+        func=lambda: webhook.exists and bool(webhook.instance.subsets),
+        print_func_log=False,
+    )
+    check_sampler(
+        sampler, "mariadb-operator-webhook has endpoints", "Timeout: mariadb-operator-webhook has no endpoints"
+    )
 
     sampler = TimeoutSampler(
         wait_timeout=300,
